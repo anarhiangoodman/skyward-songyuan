@@ -1,9 +1,8 @@
 name: Build
 
-# Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
-# those zips as a release, each shown as the phone it is for. Run by hand,
-# it can build for one device alone.
+# Every push is linted and tested, and the recovery is built for songyuan,
+# producing both the standard image and a stock-vbmeta-transplanted image
+# for pseudo-relock. A tag starting with v publishes those zips as a release.
 on:
   push:
     branches: ["**"]
@@ -11,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: The codename of the one device to build for; every device when empty
+        description: The codename of the device to build for (defaults to songyuan)
         required: false
-        default: ""
+        default: "songyuan"
 
 permissions:
   contents: read
@@ -97,12 +96,9 @@ jobs:
         env:
           DEVICE: ${{ inputs.device }}
         run: |
-          if [ -n "$DEVICE" ]; then
-            test -f "devices/$DEVICE.toml"
-            echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
-          else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
-          fi
+          device="${DEVICE:-songyuan}"
+          test -f "devices/$device.toml"
+          echo "devices=$(jq -nc --arg device "$device" '[$device]')" >> "$GITHUB_OUTPUT"
 
   recovery:
     name: Recovery for ${{ matrix.device }}
@@ -151,17 +147,29 @@ jobs:
             --config "devices/$DEVICE.toml" --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf \
             --mono-license resources/fonts/KirkMono-OFL.txt --out "out/$name.img"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Transplant stock vbmeta
+        env:
+          NAME: ${{ steps.pack.outputs.name }}
+        run: python3 scripts/sign_vbmeta.py stock/recovery.img "out/$NAME.img" "out/$NAME-vbmeta-signed.img"
       # The image is the whole partition, flashed as it is, and most of it
       # is the room the recovery leaves empty; it is handed out zipped.
-      - name: Zip the image
+      - name: Zip the images
         working-directory: out
         env:
           NAME: ${{ steps.pack.outputs.name }}
-        run: zip -9 "$NAME.zip" "$NAME.img"
-      # The artifact takes the zip's name.
+        run: |
+          zip -9 "$NAME.zip" "$NAME.img"
+          zip -9 "$NAME-vbmeta-signed.zip" "$NAME-vbmeta-signed.img"
+      # Each artifact takes the zip's name.
       - uses: actions/upload-artifact@v7
         with:
           path: out/${{ steps.pack.outputs.name }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          path: out/${{ steps.pack.outputs.name }}-vbmeta-signed.zip
           archive: false
           if-no-files-found: error
           retention-days: 7
@@ -187,19 +195,16 @@ jobs:
       - name: Sum the zips
         working-directory: images
         run: sha256sum -- *.zip > SHA256SUMS
-      # Each zip shows on the release as the phone it is for, its model and
-      # then its codename, which is how people look for theirs; a device
-      # whose zip is missing stops the release.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          zips=()
-          for config in devices/*.toml; do
-            device=$(basename "$config" .toml)
-            model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
-            zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
-            zips+=("$zip#$model ($device)")
-          done
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "${zips[@]}" images/SHA256SUMS
+          device="songyuan"
+          model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "devices/$device.toml")
+          stock=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["stock"]["version"])' "devices/$device.toml")
+          base="images/skyward-$GITHUB_REF_NAME-$device-$stock"
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            "$base-vbmeta-signed.zip#$model ($device, vbmeta-signed)" \
+            "$base.zip#$model ($device)" \
+            images/SHA256SUMS
