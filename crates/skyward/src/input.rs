@@ -10,6 +10,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 pub enum Event {
     /// A touch and when the panel reported it, on [`monotonic_ms`]'s clock.
@@ -243,10 +245,7 @@ impl Inputs {
             if direct && mt && self.panel.is_none() {
                 self.wakeful.add(dev.as_raw_fd())?;
                 self.panel = Some(Panel::new(path, dev)?);
-                for w in &self.touch_writes {
-                    fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
-                    skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
-                }
+                write_touch(&self.touch_writes)?;
             } else if keys {
                 set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
                 self.wakeful.add(dev.as_raw_fd())?;
@@ -278,6 +277,23 @@ impl Inputs {
     /// Whether a touch panel has come up.
     pub fn has_panel(&self) -> bool {
         self.panel.is_some()
+    }
+
+    /// Re-apply `touch_writes` after the display wakes, for controllers (such as
+    /// FocalTech on `songyuan`) that reset back to raw-frame mode on resume.
+    pub fn retell_touch(&self) {
+        if self.panel.is_none() || self.touch_writes.is_empty() {
+            return;
+        }
+        let writes = self.touch_writes.clone();
+        thread::spawn(move || {
+            for delay in [Duration::from_millis(150), Duration::from_millis(200)] {
+                thread::sleep(delay);
+                if let Err(e) = write_touch(&writes) {
+                    let _ = skyward_sys::kmsg(&format!("retell touchscreen failed: {e:#}"));
+                }
+            }
+        });
     }
 
     /// Readable while a device has something queued, or /dev/input changed.
@@ -330,4 +346,12 @@ impl Inputs {
         }
         Ok(out)
     }
+}
+
+fn write_touch(writes: &[Write]) -> Result<()> {
+    for w in writes {
+        fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+        skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
+    }
+    Ok(())
 }
